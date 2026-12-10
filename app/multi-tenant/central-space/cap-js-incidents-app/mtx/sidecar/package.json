@@ -1,0 +1,21 @@
+{
+  "name": "incidents-mtx",
+  "engines": {
+    "node": "^22.23.4"
+  },
+  "dependencies": {
+    "@cap-js/sdm": "../../../cap-js-sdm-1.11.0.tgz",
+    "@sap/cds": "^9",
+    "@cap-js/hana": "^2",
+    "@sap/cds-mtxs": "^3",
+    "@sap/xsenv": "^5",
+    "@sap/xssec": "^4",
+    "express": "^4"
+  },
+  "scripts": {
+    "start": "cds-serve"
+  },
+  "cds": {
+    "profile": "mtx-sidecar"
+  }
+}

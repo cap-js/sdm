@@ -1,0 +1,678 @@
+# This job will run only once PR will get merge under specified branch.
+# Once PR is merged, then this workflow will trigger the deploy-job & if it completes only then the followup job (Integration test) runs.
+
+name: Single Tenant Deploy and Integration Test
+
+on:
+  push:
+    branches:
+      - develop
+  workflow_dispatch:
+
+permissions:
+  pull-requests: read
+  id-token: write  # Required for OIDC (future enhancement)
+  contents: read   # Required for OIDC
+
+jobs:
+  deploy:
+    #if: github.event.pull_request.merged == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    environment: dev
+    env:
+      CF_API: ${{ secrets.CF_API }}
+      CF_ORG: ${{ secrets.CF_ORG }}
+      CF_SPACE: ${{ secrets.CF_SPACE }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020  # v4
+        with:
+          node-version: 22.23.4
+
+      - name: Login to Cloud Foundry
+        uses: cap-js/cf-setup@c52742d9cfff538a77265af25c054758da9813da # v2.1.0
+        with:
+          api: ${{ secrets.CF_API }}
+          org: ${{ secrets.CF_ORG }}
+          space: ${{ secrets.CF_SPACE }}
+          origin: ${{ vars.CF_USER_ORIGIN }}
+          oidc-audience: ${{ vars.CIS_ISSUER_URI }}
+
+      - name: Clone and prepare projects & Build and deploy
+        run: |
+          npm pack
+          mv *.tgz app/single-tenant/central-space/incidents-app/
+          cd app/single-tenant/central-space/incidents-app
+          npm i *.tgz
+
+      - name: Inject REPOSITORY_ID into mta.yaml
+        working-directory: app/single-tenant/central-space/incidents-app
+        run: |
+          YQ_VERSION="4.54.3"
+          YQ_SHA256="129534601871538efe0ba4c5e62a34fb1d5f469bcb975c4fddeb467d82974973"
+          wget -qO /tmp/yq "https://github.com/mikefarah/yq/releases/download/v${YQ_VERSION}/yq_linux_amd64"
+          echo "${YQ_SHA256}  /tmp/yq" | sha256sum -c -
+          sudo install -m 755 /tmp/yq /usr/local/bin/yq
+          yq -i e '(.modules[] | select(.name == "incidents-srv")).properties.REPOSITORY_ID = "${{ secrets.REPOSITORY_ID }}"' mta.yaml
+
+      - name: Build and deploy
+        working-directory: app/single-tenant/central-space/incidents-app
+        run: |
+          wget -P /tmp https://github.com/SAP/cloud-mta-build-tool/releases/download/v1.2.28/cloud-mta-build-tool_1.2.28_Linux_amd64.tar.gz
+          tar -xvzf /tmp/cloud-mta-build-tool_1.2.28_Linux_amd64.tar.gz
+          sudo mv mbt /usr/local/bin/
+          npm i -g @sap/cds-dk@9
+          mbt build
+          cf install-plugin multiapps -f
+          cf deploy mta_archives/sdmincidents_1.0.0.mtar -f
+
+  integration-test:
+    needs: deploy
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    environment: dev
+    env:
+      CF_API: ${{ secrets.CF_API }}
+      IT_USERNAME: ${{ secrets.IT_USERNAME }}
+      IT_PASSWORD: ${{ secrets.IT_PASSWORD }}
+      CF_ORG: ${{ secrets.CF_ORG }}
+      CF_SPACE: ${{ secrets.CF_SPACE }}
+      CAPAUTH_URL: ${{ secrets.CAPAUTH_URL }}
+      NOSDMROLEUSERNAME: ${{ secrets.NOSDMROLEUSERNAME }}
+      NOSDMROLEUSERPASSWORD: ${{ secrets.NOSDMROLEUSERPASSWORD }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+
+      - name: Setup Node.js environment
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020  # v4
+        with:
+          node-version: '22.23.4'
+
+      - name: Login to Cloud Foundry
+        uses: cap-js/cf-setup@c52742d9cfff538a77265af25c054758da9813da # v2.1.0
+        with:
+          api: ${{ secrets.CF_API }}
+          org: ${{ secrets.CF_ORG }}
+          space: ${{ secrets.CF_SPACE }}
+          origin: ${{ vars.CF_USER_ORIGIN }}
+          oidc-audience: ${{ vars.CIS_ISSUER_URI }}
+
+      - name: Fetch and Mask Client Secret and ID
+        id: fetch_secret
+        run: |
+          # Retry logic to handle transient CF API rate limits
+          MAX_RETRIES=3
+          RETRY_DELAY=10
+          for attempt in $(seq 1 $MAX_RETRIES); do
+            service_instance_guid=$(cf service sdm-incidents-auth --guid 2>/dev/null || echo "")
+            if [ -n "$service_instance_guid" ]; then
+              break
+            fi
+            if [ $attempt -lt $MAX_RETRIES ]; then
+              echo "⏳ Attempt $attempt failed, retrying in ${RETRY_DELAY}s..."
+              sleep $RETRY_DELAY
+              RETRY_DELAY=$((RETRY_DELAY * 2))
+            fi
+          done
+          if [ -z "$service_instance_guid" ]; then
+            echo "❌ Error: Unable to retrieve service instance GUID after $MAX_RETRIES attempts"; exit 1;
+          fi
+          bindings_response=$(cf curl "/v3/service_credential_bindings?service_instance_guids=${service_instance_guid}")
+          binding_guid=$(echo "$bindings_response" | jq -r '.resources[0].guid')
+          if [ -z "$binding_guid" ] || [ "$binding_guid" = "null" ]; then
+            echo "Error: Unable to retrieve binding GUID"; exit 1;
+          fi
+          binding_details=$(cf curl "/v3/service_credential_bindings/${binding_guid}/details")
+          clientSecret=$(echo "$binding_details" | jq -r '.credentials.clientsecret')
+          if [ -z "$clientSecret" ] || [ "$clientSecret" = "null" ]; then
+            echo "Error: clientSecret is not set or is null"; exit 1;
+          fi
+          escapedClientSecret=$(echo "$clientSecret" | sed 's/\$/\\$/g')
+          clientID=$(echo "$binding_details" | jq -r '.credentials.clientid')
+          if [ -z "$clientID" ] || [ "$clientID" = "null" ]; then
+            echo "Error: clientID is not set or is null"; exit 1;
+          fi
+          # Mask both raw and escaped forms — they differ if the secret contains '$',
+          # and GitHub only masks exact string matches
+          echo "::add-mask::${clientSecret}"
+          echo "::add-mask::${escapedClientSecret}"
+          echo "::add-mask::${clientID}"
+          echo "CLIENT_SECRET=${escapedClientSecret}" >> "$GITHUB_ENV"
+          echo "CLIENT_ID=${clientID}" >> "$GITHUB_ENV"
+          # Mask secrets in logs to prevent any appearance from being printed
+          echo "::add-mask::${escapedClientSecret}"
+          echo "::add-mask::${clientID}"
+          # Fetch SDM CMIS credentials from the 'sdm' service binding for incidents-srv
+          cmis_service_guid=$(cf service sdm --guid)
+          if [ -z "$cmis_service_guid" ]; then
+            echo "Error: Unable to retrieve SDM service instance GUID"; exit 1;
+          fi
+          cmis_bindings_response=$(cf curl "/v3/service_credential_bindings?service_instance_guids=${cmis_service_guid}")
+          incidents_app_guid=$(cf app incidents-srv --guid)
+          cmis_binding_guid=$(echo "$cmis_bindings_response" | jq -r \
+            --arg app_guid "$incidents_app_guid" \
+            '.resources[] | select(.relationships.app.data.guid == $app_guid) | .guid' | head -1)
+          if [ -z "$cmis_binding_guid" ] || [ "$cmis_binding_guid" = "null" ]; then
+            echo "Error: Unable to retrieve SDM binding GUID for incidents-srv"; exit 1;
+          fi
+          cmis_binding_details=$(cf curl "/v3/service_credential_bindings/${cmis_binding_guid}/details")
+          cmis_client_secret=$(echo "$cmis_binding_details" | jq -r '.credentials.uaa.clientsecret // .credentials.clientsecret // empty')
+          if [ -z "$cmis_client_secret" ] || [ "$cmis_client_secret" = "null" ]; then
+            echo "Error: SDM clientsecret is not set or is null"; exit 1;
+          fi
+          echo "::add-mask::${cmis_client_secret}"
+          cmis_client_id=$(echo "$cmis_binding_details" | jq -r '.credentials.uaa.clientid // .credentials.clientid // empty')
+          if [ -z "$cmis_client_id" ] || [ "$cmis_client_id" = "null" ]; then
+            echo "Error: SDM clientid is not set or is null"; exit 1;
+          fi
+          echo "::add-mask::${cmis_client_id}"
+          cmis_url=$(echo "$cmis_binding_details" | jq -r '.credentials.uri // .credentials.endpoints.ecm_service // .credentials.url // empty')
+          if [ -z "$cmis_url" ] || [ "$cmis_url" = "null" ]; then
+            echo "Error: SDM CMIS URL not found in binding details"; exit 1;
+          fi
+          echo "::add-mask::${cmis_url}"
+          escaped_cmis_client_secret=$(echo "$cmis_client_secret" | sed 's/\$/\\$/g')
+          escaped_cmis_url=$(echo "$cmis_url" | sed 's/\$/\\$/g')
+          echo "CMIS_CLIENT_SECRET=${escaped_cmis_client_secret}" >> "$GITHUB_ENV"
+          echo "CMIS_CLIENT_ID=${cmis_client_id}" >> "$GITHUB_ENV"
+          echo "CMIS_URL=${escaped_cmis_url}" >> "$GITHUB_ENV"
+
+      - name: Run integration tests
+        run: |
+          JSON_FILE="test/integration/credentials.json"
+          trap 'rm -f "$JSON_FILE"' EXIT
+
+          appUrl="$CF_ORG-$CF_SPACE-incidents-srv.cfapps.eu12.hana.ondemand.com"
+          # Avoid echoing command with secrets: run sensitive jq in a subshell with xtrace disabled
+          (
+            set +x
+            jq \
+              --arg appUrl "$appUrl" \
+              --arg authUrl "$CAPAUTH_URL" \
+              --arg clientID "${{ env.CLIENT_ID }}" \
+              --arg clientSecret "${{ env.CLIENT_SECRET }}" \
+              --arg username "$IT_USERNAME" \
+              --arg password "$IT_PASSWORD" \
+              --arg noSDMRoleUsername "$NOSDMROLEUSERNAME" \
+              --arg noSDMRoleUserPassword "$NOSDMROLEUSERPASSWORD" \
+              --arg cmisUrl "${{ env.CMIS_URL }}" \
+              --arg cmisClientID "${{ env.CMIS_CLIENT_ID }}" \
+              --arg cmisClientSecret "${{ env.CMIS_CLIENT_SECRET }}" \
+              --arg defaultRepositoryID "${{ secrets.DEFAULTREPOSITORYID }}" \
+              --arg virusScanRepositoryID "${{ secrets.VIRUSSCANREPOSITORYID }}" \
+              '
+              .appUrl = $appUrl
+              | .authUrl = $authUrl
+              | .clientID = $clientID
+              | .clientSecret = $clientSecret
+              | .username = $username
+              | .password = $password
+              | .noSDMRoleUsername = $noSDMRoleUsername
+              | .noSDMRoleUserPassword = $noSDMRoleUserPassword
+              | .CMIS_URL = $cmisUrl
+              | .cmisClientID = $cmisClientID
+              | .cmisClientSecret = $cmisClientSecret
+              | .defaultRepositoryID = $defaultRepositoryID
+              | .virusScanRepositoryID = $virusScanRepositoryID
+              ' "$JSON_FILE" > "temp.json"
+          )
+          mv "temp.json" "$JSON_FILE"
+          # Print only non-sensitive fields — never print credential fields
+          jq '{ appUrl, authUrl }' "$JSON_FILE"
+
+          npm install
+
+          echo ""
+          echo "📋 Running Single-Tenant Draft-enabled Entity(Books) Integration Tests..."
+          TENANCY_MODEL=single npm run integration-test
+
+          echo ""
+          echo "📋 Running Single-Tenant Non-draft Entity(Projects) Integration Tests..."
+          TENANCY_MODEL=single npm run integration-test-non-draft
+
+          echo ""
+          echo "📋 Running Technical user Single-Tenant Non-draft Entity(Projects) Integration Tests..."
+          TOKEN_FLOW=technicalUser TENANCY_MODEL=single npm run integration-test-non-draft
+
+          echo ""
+          echo "📋 Running Technical user Single-Tenant Draft-enabled Entity(Books) Integration Tests..."
+          TOKEN_FLOW=technicalUser TENANCY_MODEL=single npm run integration-test
+
+  versioned-repo-setup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    needs: integration-test
+    environment: dev
+    env:
+      CF_API: ${{ secrets.CF_API }}
+      CF_ORG: ${{ secrets.CF_ORG }}
+      CF_SPACE: ${{ secrets.CF_SPACE }}
+    steps:
+      - name: Login to Cloud Foundry
+        uses: cap-js/cf-setup@c52742d9cfff538a77265af25c054758da9813da # v2.1.0
+        with:
+          api: ${{ secrets.CF_API }}
+          org: ${{ secrets.CF_ORG }}
+          space: ${{ secrets.CF_SPACE }}
+          origin: ${{ vars.CF_USER_ORIGIN }}
+          oidc-audience: ${{ vars.CIS_ISSUER_URI }}
+
+      - name: Switch to Versioned Repository
+        run: |
+          cf set-env incidents-srv REPOSITORY_ID "${{ secrets.VERSIONEDREPOSITORYID }}"
+          cf restage incidents-srv > /dev/null 2>&1
+
+  versioned-integration-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    needs: versioned-repo-setup
+    environment: dev
+    env:
+      CF_API: ${{ secrets.CF_API }}
+      IT_USERNAME: ${{ secrets.IT_USERNAME }}
+      IT_PASSWORD: ${{ secrets.IT_PASSWORD }}
+      CF_ORG: ${{ secrets.CF_ORG }}
+      CF_SPACE: ${{ secrets.CF_SPACE }}
+      CAPAUTH_URL: ${{ secrets.CAPAUTH_URL }}
+      NOSDMROLEUSERNAME: ${{ secrets.NOSDMROLEUSERNAME }}
+      NOSDMROLEUSERPASSWORD: ${{ secrets.NOSDMROLEUSERPASSWORD }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+
+      - name: Setup Node.js environment
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020  # v4
+        with:
+          node-version: '22.23.4'
+
+      - name: Login to Cloud Foundry
+        uses: cap-js/cf-setup@c52742d9cfff538a77265af25c054758da9813da # v2.1.0
+        with:
+          api: ${{ secrets.CF_API }}
+          org: ${{ secrets.CF_ORG }}
+          space: ${{ secrets.CF_SPACE }}
+          origin: ${{ vars.CF_USER_ORIGIN }}
+          oidc-audience: ${{ vars.CIS_ISSUER_URI }}
+
+      - name: Fetch Client Credentials
+        id: fetch_secret
+        run: |
+          service_instance_guid=$(cf service sdm-incidents-auth --guid)
+          bindings_response=$(cf curl "/v3/service_credential_bindings?service_instance_guids=${service_instance_guid}")
+          binding_guid=$(echo "$bindings_response" | jq -r '.resources[0].guid')
+          binding_details=$(cf curl "/v3/service_credential_bindings/${binding_guid}/details")
+          clientSecret=$(echo "$binding_details" | jq -r '.credentials.clientsecret')
+          escapedClientSecret=$(echo "$clientSecret" | sed 's/\$/\\$/g')
+          clientID=$(echo "$binding_details" | jq -r '.credentials.clientid')
+          echo "::add-mask::${clientSecret}"
+          echo "::add-mask::${escapedClientSecret}"
+          echo "::add-mask::${clientID}"
+          echo "CLIENT_SECRET=${escapedClientSecret}" >> "$GITHUB_ENV"
+          echo "CLIENT_ID=${clientID}" >> "$GITHUB_ENV"
+          # Fetch SDM CMIS credentials from the 'sdm' service binding for incidents-srv
+          cmis_service_guid=$(cf service sdm --guid)
+          if [ -z "$cmis_service_guid" ]; then
+            echo "Error: Unable to retrieve SDM service instance GUID"; exit 1;
+          fi
+          cmis_bindings_response=$(cf curl "/v3/service_credential_bindings?service_instance_guids=${cmis_service_guid}")
+          incidents_app_guid=$(cf app incidents-srv --guid)
+          cmis_binding_guid=$(echo "$cmis_bindings_response" | jq -r \
+            --arg app_guid "$incidents_app_guid" \
+            '.resources[] | select(.relationships.app.data.guid == $app_guid) | .guid' | head -1)
+          if [ -z "$cmis_binding_guid" ] || [ "$cmis_binding_guid" = "null" ]; then
+            echo "Error: Unable to retrieve SDM binding GUID for incidents-srv"; exit 1;
+          fi
+          cmis_binding_details=$(cf curl "/v3/service_credential_bindings/${cmis_binding_guid}/details")
+          cmis_client_secret=$(echo "$cmis_binding_details" | jq -r '.credentials.uaa.clientsecret // .credentials.clientsecret // empty')
+          if [ -z "$cmis_client_secret" ] || [ "$cmis_client_secret" = "null" ]; then
+            echo "Error: SDM clientsecret is not set or is null"; exit 1;
+          fi
+          echo "::add-mask::${cmis_client_secret}"
+          cmis_client_id=$(echo "$cmis_binding_details" | jq -r '.credentials.uaa.clientid // .credentials.clientid // empty')
+          if [ -z "$cmis_client_id" ] || [ "$cmis_client_id" = "null" ]; then
+            echo "Error: SDM clientid is not set or is null"; exit 1;
+          fi
+          echo "::add-mask::${cmis_client_id}"
+          cmis_url=$(echo "$cmis_binding_details" | jq -r '.credentials.uri // .credentials.endpoints.ecm_service // .credentials.url // empty')
+          if [ -z "$cmis_url" ] || [ "$cmis_url" = "null" ]; then
+            echo "Error: SDM CMIS URL not found in binding details"; exit 1;
+          fi
+          echo "::add-mask::${cmis_url}"
+          escaped_cmis_client_secret=$(echo "$cmis_client_secret" | sed 's/\$/\\$/g')
+          escaped_cmis_url=$(echo "$cmis_url" | sed 's/\$/\\$/g')
+          printf 'CMIS_CLIENT_SECRET=%s\n' "$escaped_cmis_client_secret" >> "$GITHUB_ENV"
+          printf 'CMIS_CLIENT_ID=%s\n' "$cmis_client_id" >> "$GITHUB_ENV"
+          printf 'CMIS_URL=%s\n' "$escaped_cmis_url" >> "$GITHUB_ENV"
+
+      - name: Generate credentials.json and run versioned integration tests
+        run: |
+          set -e
+          JSON_FILE="test/integration/credentials.json"
+          appUrl="$CF_ORG-$CF_SPACE-incidents-srv.cfapps.eu12.hana.ondemand.com"
+
+          (
+            set +x
+            cat > "$JSON_FILE" <<EOL
+          {
+            "appUrl": "$appUrl",
+            "authUrl": "$CAPAUTH_URL",
+            "clientID": "${{ env.CLIENT_ID }}",
+            "clientSecret": "${{ env.CLIENT_SECRET }}",
+            "username": "$IT_USERNAME",
+            "password": "$IT_PASSWORD",
+            "noSDMRoleUsername": "$NOSDMROLEUSERNAME",
+            "noSDMRoleUserPassword": "$NOSDMROLEUSERPASSWORD",
+            "virusScanRepositoryID": "${{ secrets.VIRUSSCANREPOSITORYID }}",
+            "defaultRepositoryID": "${{ secrets.DEFAULTREPOSITORYID }}",
+            "CMIS_URL": "${{ env.CMIS_URL }}",
+            "cmisClientID": "${{ env.CMIS_CLIENT_ID }}",
+            "cmisClientSecret": "${{ env.CMIS_CLIENT_SECRET }}",
+            "APP_NAME": "incidents-srv",
+            "MT_APP_NAME": "incidents-mtx-srv"
+          }
+          EOL
+          )
+
+          npm install
+
+          echo "Running Versioned Repository Integration Tests..."
+          TENANCY_MODEL=single npx jest --config jest-integration-versioned.config.js
+
+  virusscan-repo-setup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    needs: versioned-integration-test
+    environment: dev
+    env:
+      CF_API: ${{ secrets.CF_API }}
+      CF_ORG: ${{ secrets.CF_ORG }}
+      CF_SPACE: ${{ secrets.CF_SPACE }}
+    steps:
+      - name: Login to Cloud Foundry
+        uses: cap-js/cf-setup@c52742d9cfff538a77265af25c054758da9813da # v2.1.0
+        with:
+          api: ${{ secrets.CF_API }}
+          org: ${{ secrets.CF_ORG }}
+          space: ${{ secrets.CF_SPACE }}
+          origin: ${{ vars.CF_USER_ORIGIN }}
+          oidc-audience: ${{ vars.CIS_ISSUER_URI }}
+
+      - name: Switch to Virus Scan Repository
+        run: |
+          cf set-env incidents-srv REPOSITORY_ID "${{ secrets.VIRUSSCANREPOSITORYID }}"
+          cf restage incidents-srv > /dev/null 2>&1
+
+  virusscan-integration-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    needs: virusscan-repo-setup
+    environment: dev
+    env:
+      CF_API: ${{ secrets.CF_API }}
+      IT_USERNAME: ${{ secrets.IT_USERNAME }}
+      IT_PASSWORD: ${{ secrets.IT_PASSWORD }}
+      CF_ORG: ${{ secrets.CF_ORG }}
+      CF_SPACE: ${{ secrets.CF_SPACE }}
+      CAPAUTH_URL: ${{ secrets.CAPAUTH_URL }}
+      NOSDMROLEUSERNAME: ${{ secrets.NOSDMROLEUSERNAME }}
+      NOSDMROLEUSERPASSWORD: ${{ secrets.NOSDMROLEUSERPASSWORD }}
+      FILE_URL: 'http://www.eicar.org/download/eicar.com.txt'
+      DOWNLOAD_PATH: 'eicar.com.txt'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+
+      - name: Setup Node.js environment
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020  # v4
+        with:
+          node-version: '22.23.4'
+
+      - name: Login to Cloud Foundry
+        uses: cap-js/cf-setup@c52742d9cfff538a77265af25c054758da9813da # v2.1.0
+        with:
+          api: ${{ secrets.CF_API }}
+          org: ${{ secrets.CF_ORG }}
+          space: ${{ secrets.CF_SPACE }}
+          origin: ${{ vars.CF_USER_ORIGIN }}
+          oidc-audience: ${{ vars.CIS_ISSUER_URI }}
+
+      - name: Fetch Client Credentials
+        id: fetch_secret
+        run: |
+          service_instance_guid=$(cf service sdm-incidents-auth --guid)
+          bindings_response=$(cf curl "/v3/service_credential_bindings?service_instance_guids=${service_instance_guid}")
+          binding_guid=$(echo "$bindings_response" | jq -r '.resources[0].guid')
+          binding_details=$(cf curl "/v3/service_credential_bindings/${binding_guid}/details")
+          clientSecret=$(echo "$binding_details" | jq -r '.credentials.clientsecret')
+          escapedClientSecret=$(echo "$clientSecret" | sed 's/\$/\\$/g')
+          clientID=$(echo "$binding_details" | jq -r '.credentials.clientid')
+          echo "::add-mask::${clientSecret}"
+          echo "::add-mask::${escapedClientSecret}"
+          echo "::add-mask::${clientID}"
+          echo "CLIENT_SECRET=${escapedClientSecret}" >> "$GITHUB_ENV"
+          echo "CLIENT_ID=${clientID}" >> "$GITHUB_ENV"
+          # Fetch SDM CMIS credentials from the 'sdm' service binding for incidents-srv
+          cmis_service_guid=$(cf service sdm --guid)
+          if [ -z "$cmis_service_guid" ]; then
+            echo "Error: Unable to retrieve SDM service instance GUID"; exit 1;
+          fi
+          cmis_bindings_response=$(cf curl "/v3/service_credential_bindings?service_instance_guids=${cmis_service_guid}")
+          incidents_app_guid=$(cf app incidents-srv --guid)
+          cmis_binding_guid=$(echo "$cmis_bindings_response" | jq -r \
+            --arg app_guid "$incidents_app_guid" \
+            '.resources[] | select(.relationships.app.data.guid == $app_guid) | .guid' | head -1)
+          if [ -z "$cmis_binding_guid" ] || [ "$cmis_binding_guid" = "null" ]; then
+            echo "Error: Unable to retrieve SDM binding GUID for incidents-srv"; exit 1;
+          fi
+          cmis_binding_details=$(cf curl "/v3/service_credential_bindings/${cmis_binding_guid}/details")
+          cmis_client_secret=$(echo "$cmis_binding_details" | jq -r '.credentials.uaa.clientsecret // .credentials.clientsecret // empty')
+          if [ -z "$cmis_client_secret" ] || [ "$cmis_client_secret" = "null" ]; then
+            echo "Error: SDM clientsecret is not set or is null"; exit 1;
+          fi
+          echo "::add-mask::${cmis_client_secret}"
+          cmis_client_id=$(echo "$cmis_binding_details" | jq -r '.credentials.uaa.clientid // .credentials.clientid // empty')
+          if [ -z "$cmis_client_id" ] || [ "$cmis_client_id" = "null" ]; then
+            echo "Error: SDM clientid is not set or is null"; exit 1;
+          fi
+          echo "::add-mask::${cmis_client_id}"
+          cmis_url=$(echo "$cmis_binding_details" | jq -r '.credentials.uri // .credentials.endpoints.ecm_service // .credentials.url // empty')
+          if [ -z "$cmis_url" ] || [ "$cmis_url" = "null" ]; then
+            echo "Error: SDM CMIS URL not found in binding details"; exit 1;
+          fi
+          echo "::add-mask::${cmis_url}"
+          escaped_cmis_client_secret=$(echo "$cmis_client_secret" | sed 's/\$/\\$/g')
+          escaped_cmis_url=$(echo "$cmis_url" | sed 's/\$/\\$/g')
+          printf 'CMIS_CLIENT_SECRET=%s\n' "$escaped_cmis_client_secret" >> "$GITHUB_ENV"
+          printf 'CMIS_CLIENT_ID=%s\n' "$cmis_client_id" >> "$GITHUB_ENV"
+          printf 'CMIS_URL=%s\n' "$escaped_cmis_url" >> "$GITHUB_ENV"
+
+      - name: Download virus test file
+        run: |
+          curl -fSL "$FILE_URL" -o "test/integration/$DOWNLOAD_PATH"
+          if [ -f "test/integration/$DOWNLOAD_PATH" ]; then
+            echo "EICAR file downloaded: $(wc -c < "test/integration/$DOWNLOAD_PATH") bytes"
+          else
+            echo "Error: EICAR file not found"; exit 1
+          fi
+
+      - name: Generate credentials.json and run virus scan integration tests
+        run: |
+          set -e
+          JSON_FILE="test/integration/credentials.json"
+          appUrl="$CF_ORG-$CF_SPACE-incidents-srv.cfapps.eu12.hana.ondemand.com"
+
+          (
+            set +x
+            cat > "$JSON_FILE" <<EOL
+          {
+            "appUrl": "$appUrl",
+            "authUrl": "$CAPAUTH_URL",
+            "clientID": "${{ env.CLIENT_ID }}",
+            "clientSecret": "${{ env.CLIENT_SECRET }}",
+            "username": "$IT_USERNAME",
+            "password": "$IT_PASSWORD",
+            "noSDMRoleUsername": "$NOSDMROLEUSERNAME",
+            "noSDMRoleUserPassword": "$NOSDMROLEUSERPASSWORD",
+            "virusScanRepositoryID": "${{ secrets.VIRUSSCANREPOSITORYID }}",
+            "defaultRepositoryID": "${{ secrets.DEFAULTREPOSITORYID }}",
+            "CMIS_URL": "${{ env.CMIS_URL }}",
+            "cmisClientID": "${{ env.CMIS_CLIENT_ID }}",
+            "cmisClientSecret": "${{ env.CMIS_CLIENT_SECRET }}",
+            "APP_NAME": "incidents-srv",
+            "MT_APP_NAME": "incidents-mtx-srv"
+          }
+          EOL
+          )
+
+          npm install
+
+          echo "Running Virus Scan Integration Tests..."
+          TENANCY_MODEL=single EICAR_FILE_PATH=test/integration/eicar.com.txt npm run integration-test-virus-scan
+
+  virusscan-repo-cleanup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    needs: [versioned-integration-test, virusscan-integration-test]
+    if: always() && (needs.versioned-integration-test.result != 'skipped' || needs.virusscan-integration-test.result != 'skipped')
+    environment: dev
+    env:
+      CF_API: ${{ secrets.CF_API }}
+      CF_ORG: ${{ secrets.CF_ORG }}
+      CF_SPACE: ${{ secrets.CF_SPACE }}
+    steps:
+      - name: Login to Cloud Foundry
+        uses: cap-js/cf-setup@c52742d9cfff538a77265af25c054758da9813da # v2.1.0
+        with:
+          api: ${{ secrets.CF_API }}
+          org: ${{ secrets.CF_ORG }}
+          space: ${{ secrets.CF_SPACE }}
+          origin: ${{ vars.CF_USER_ORIGIN }}
+          oidc-audience: ${{ vars.CIS_ISSUER_URI }}
+
+      - name: Revert to Default Repository
+        run: |
+          cf set-env incidents-srv REPOSITORY_ID "${{ secrets.DEFAULTREPOSITORYID }}"
+          cf restage incidents-srv > /dev/null 2>&1
+
+  repospecific-integration-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    needs: [virusscan-integration-test, virusscan-repo-cleanup]
+    if: false
+    environment: dev
+    env:
+      CF_API: ${{ secrets.CF_API }}
+      IT_USERNAME: ${{ secrets.IT_USERNAME }}
+      IT_PASSWORD: ${{ secrets.IT_PASSWORD }}
+      CF_ORG: ${{ secrets.CF_ORG }}
+      CF_SPACE: ${{ secrets.CF_SPACE }}
+      CAPAUTH_URL: ${{ secrets.CAPAUTH_URL }}
+      NOSDMROLEUSERNAME: ${{ secrets.NOSDMROLEUSERNAME }}
+      NOSDMROLEUSERPASSWORD: ${{ secrets.NOSDMROLEUSERPASSWORD }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+
+      - name: Setup Node.js environment
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020  # v4
+        with:
+          node-version: '22.23.4'
+
+      - name: Login to Cloud Foundry
+        uses: cap-js/cf-setup@c52742d9cfff538a77265af25c054758da9813da # v2.1.0
+        with:
+          api: ${{ secrets.CF_API }}
+          org: ${{ secrets.CF_ORG }}
+          space: ${{ secrets.CF_SPACE }}
+          origin: ${{ vars.CF_USER_ORIGIN }}
+          oidc-audience: ${{ vars.CIS_ISSUER_URI }}
+
+      - name: Fetch Client Credentials
+        id: fetch_secret
+        run: |
+          service_instance_guid=$(cf service sdm-incidents-auth --guid)
+          bindings_response=$(cf curl "/v3/service_credential_bindings?service_instance_guids=${service_instance_guid}")
+          binding_guid=$(echo "$bindings_response" | jq -r '.resources[0].guid')
+          binding_details=$(cf curl "/v3/service_credential_bindings/${binding_guid}/details")
+          clientSecret=$(echo "$binding_details" | jq -r '.credentials.clientsecret')
+          escapedClientSecret=$(echo "$clientSecret" | sed 's/\$/\\$/g')
+          clientID=$(echo "$binding_details" | jq -r '.credentials.clientid')
+          echo "::add-mask::${clientSecret}"
+          echo "::add-mask::${escapedClientSecret}"
+          echo "::add-mask::${clientID}"
+          echo "CLIENT_SECRET=${escapedClientSecret}" >> "$GITHUB_ENV"
+          echo "CLIENT_ID=${clientID}" >> "$GITHUB_ENV"
+          # Fetch SDM CMIS credentials from the 'sdm' service binding for incidents-srv
+          cmis_service_guid=$(cf service sdm --guid)
+          if [ -z "$cmis_service_guid" ]; then
+            echo "Error: Unable to retrieve SDM service instance GUID"; exit 1;
+          fi
+          cmis_bindings_response=$(cf curl "/v3/service_credential_bindings?service_instance_guids=${cmis_service_guid}")
+          incidents_app_guid=$(cf app incidents-srv --guid)
+          cmis_binding_guid=$(echo "$cmis_bindings_response" | jq -r \
+            --arg app_guid "$incidents_app_guid" \
+            '.resources[] | select(.relationships.app.data.guid == $app_guid) | .guid' | head -1)
+          if [ -z "$cmis_binding_guid" ] || [ "$cmis_binding_guid" = "null" ]; then
+            echo "Error: Unable to retrieve SDM binding GUID for incidents-srv"; exit 1;
+          fi
+          cmis_binding_details=$(cf curl "/v3/service_credential_bindings/${cmis_binding_guid}/details")
+          cmis_client_secret=$(echo "$cmis_binding_details" | jq -r '.credentials.uaa.clientsecret // .credentials.clientsecret // empty')
+          if [ -z "$cmis_client_secret" ] || [ "$cmis_client_secret" = "null" ]; then
+            echo "Error: SDM clientsecret is not set or is null"; exit 1;
+          fi
+          echo "::add-mask::${cmis_client_secret}"
+          cmis_client_id=$(echo "$cmis_binding_details" | jq -r '.credentials.uaa.clientid // .credentials.clientid // empty')
+          if [ -z "$cmis_client_id" ] || [ "$cmis_client_id" = "null" ]; then
+            echo "Error: SDM clientid is not set or is null"; exit 1;
+          fi
+          echo "::add-mask::${cmis_client_id}"
+          cmis_url=$(echo "$cmis_binding_details" | jq -r '.credentials.uri // .credentials.endpoints.ecm_service // .credentials.url // empty')
+          if [ -z "$cmis_url" ] || [ "$cmis_url" = "null" ]; then
+            echo "Error: SDM CMIS URL not found in binding details"; exit 1;
+          fi
+          echo "::add-mask::${cmis_url}"
+          escaped_cmis_client_secret=$(echo "$cmis_client_secret" | sed 's/\$/\\$/g')
+          escaped_cmis_url=$(echo "$cmis_url" | sed 's/\$/\\$/g')
+          printf 'CMIS_CLIENT_SECRET=%s\n' "$escaped_cmis_client_secret" >> "$GITHUB_ENV"
+          printf 'CMIS_CLIENT_ID=%s\n' "$cmis_client_id" >> "$GITHUB_ENV"
+          printf 'CMIS_URL=%s\n' "$escaped_cmis_url" >> "$GITHUB_ENV"
+
+      - name: Generate credentials.json and run repo-specific integration tests
+        run: |
+          set -e
+          JSON_FILE="test/integration/credentials.json"
+          appUrl="$CF_ORG-$CF_SPACE-incidents-srv.cfapps.eu12.hana.ondemand.com"
+
+          (
+            set +x
+            cat > "$JSON_FILE" <<EOL
+          {
+            "appUrl": "$appUrl",
+            "authUrl": "$CAPAUTH_URL",
+            "clientID": "${{ env.CLIENT_ID }}",
+            "clientSecret": "${{ env.CLIENT_SECRET }}",
+            "username": "$IT_USERNAME",
+            "password": "$IT_PASSWORD",
+            "noSDMRoleUsername": "$NOSDMROLEUSERNAME",
+            "noSDMRoleUserPassword": "$NOSDMROLEUSERPASSWORD",
+            "virusScanRepositoryID": "${{ secrets.VIRUSSCANREPOSITORYID }}",
+            "defaultRepositoryID": "${{ secrets.DEFAULTREPOSITORYID }}",
+            "CMIS_URL": "${{ env.CMIS_URL }}",
+            "cmisClientID": "${{ env.CMIS_CLIENT_ID }}",
+            "cmisClientSecret": "${{ env.CMIS_CLIENT_SECRET }}",
+            "APP_NAME": "incidents-srv",
+            "MT_APP_NAME": "incidents-mtx-srv"
+          }
+          EOL
+          )
+
+          npm install
+
+          echo "Running Repo-Specific Integration Tests..."
+          TENANCY_MODEL=single npx jest --config jest-integration-repo-specific.config.js

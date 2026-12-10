@@ -1,0 +1,137 @@
+name: Deploy
+
+on:
+  workflow_dispatch:
+    inputs:
+      cfspace:
+        description: 'The Cloud Foundry space to deploy to'
+        required: true
+        default: 'abc'
+      sdm_branch:
+        description: 'Branch name for sdm repository'
+        required: true
+        default: 'abc'
+      applicationVersion:
+        description: 'Version for the application deployment (updates manifest.json)'
+        required: true
+        default: '0.0.9'
+      REPOSITORY_ID:
+        description: 'ID of the repository for tracking/metadata (updates mta.yaml)'
+        required: true
+        default: 'abc'
+
+permissions:
+  contents: read
+  id-token: write  # For future OIDC enhancement
+
+jobs:
+  Deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    environment: dev  # Using dev environment with protected secrets
+    env:
+      CF_API: ${{ secrets.CF_API }}
+      CF_ORG: ${{ secrets.CF_ORG }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+        with:
+          ref: ${{ github.event.inputs.sdm_branch }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020  # v4
+        with:
+          node-version: 22.23.4
+
+      - name: Login to Cloud Foundry
+        uses: cap-js/cf-setup@c52742d9cfff538a77265af25c054758da9813da # v2.1.0
+        with:
+          api: ${{ secrets.CF_API }}
+          org: ${{ secrets.CF_ORG }}
+          space: ${{ github.event.inputs.cfspace }}
+          origin: ${{ vars.CF_USER_ORIGIN }}
+          oidc-audience: ${{ vars.CIS_ISSUER_URI }}
+
+      - name: Clone projects & Update manifest/mta files
+        run: |
+          echo "Preparing incidents app for deployment..."
+          # Install jq and yq quietly
+          sudo apt-get update -qq
+          sudo apt-get install -y jq -qq
+          sudo wget -qO /usr/local/bin/yq https://github.com/mikefarah/yq/releases/latest/download/yq_linux_amd64
+          sudo chmod a+x /usr/local/bin/yq
+          echo "jq and yq tools installed."
+
+          # Pack SDM plugin and install into the single-tenant personal-space incidents app
+          npm pack --silent > /dev/null
+          mv *.tgz app/single-tenant/personal-space/incidents-app/
+
+          cd app/single-tenant/personal-space/incidents-app
+
+          # --- Update applicationVersion in app/incidents/webapp/manifest.json ---
+          MANIFEST_FILE="app/incidents/webapp/manifest.json"
+          NEW_APP_VERSION="${{ github.event.inputs.applicationVersion }}"
+          if [ -f "$MANIFEST_FILE" ]; then
+            echo "--- Full manifest.json content (BEFORE update) ---"
+            cat "$MANIFEST_FILE"
+            echo "--- Original manifest.json applicationVersion value (BEFORE update) ---"
+            jq '."sap.app".applicationVersion.version' "$MANIFEST_FILE" || echo "Path not found in manifest or file empty."
+
+            jq --arg new_version "$NEW_APP_VERSION" '."sap.app".applicationVersion.version = $new_version' "$MANIFEST_FILE" > "${MANIFEST_FILE}.tmp" && \
+            mv "${MANIFEST_FILE}.tmp" "$MANIFEST_FILE"
+
+            echo "--- Full manifest.json content (AFTER update) ---"
+            cat "$MANIFEST_FILE"
+            echo "--- Updated manifest.json applicationVersion value (AFTER update) ---"
+            jq '."sap.app".applicationVersion.version' "$MANIFEST_FILE"
+            echo "Updated manifest.json: applicationVersion set to $NEW_APP_VERSION"
+          else
+            echo "Error: manifest.json not found at $MANIFEST_FILE. Cannot update applicationVersion."
+            exit 1
+          fi
+
+          # --- Update REPOSITORY_ID in mta.yaml ---
+          MTA_FILE="mta.yaml"
+          NEW_REPO_ID="${{ github.event.inputs.REPOSITORY_ID }}"
+
+          if [ -f "$MTA_FILE" ]; then
+            echo "--- Full mta.yaml content (BEFORE update) ---"
+            cat "$MTA_FILE"
+            echo "--- Original mta.yaml REPOSITORY_ID value (BEFORE update) ---"
+            yq e '.modules[] | select(.name == "incidents-srv") | .properties.REPOSITORY_ID' "$MTA_FILE" || echo "Path not found in mta.yaml or file empty."
+
+            yq -i e '(.modules[] | select(.name == "incidents-srv")).properties.REPOSITORY_ID = "'"$NEW_REPO_ID"'"' "$MTA_FILE"
+
+            echo "--- Full mta.yaml content (AFTER update) ---"
+            cat "$MTA_FILE"
+            echo "--- Updated mta.yaml REPOSITORY_ID value (AFTER update) ---"
+            yq e '.modules[] | select(.name == "incidents-srv") | .properties.REPOSITORY_ID' "$MTA_FILE"
+            echo "Updated mta.yaml: REPOSITORY_ID set to $NEW_REPO_ID"
+          else
+            echo "Error: mta.yaml not found at $MTA_FILE. Cannot update REPOSITORY_ID."
+            exit 1
+          fi
+
+          # --- Install npm dependencies for incidents-app, including the sdm package ---
+          npm i *.tgz --silent
+
+      - name: Build and deploy
+        working-directory: app/single-tenant/personal-space/incidents-app
+        run: |
+          echo "Starting build and deployment..."
+          # Final verification before mbt build (these checks will appear in logs)
+          echo "Verifying manifest.json version before mbt build:"
+          jq '."sap.app".applicationVersion.version' app/incidents/webapp/manifest.json
+          echo "Verifying mta.yaml REPOSITORY_ID before mbt build:"
+          yq e '.modules[] | select(.name == "incidents-srv") | .properties.REPOSITORY_ID' mta.yaml
+          # Download and setup mbt (wget output redirected)
+          wget -P /tmp https://github.com/SAP/cloud-mta-build-tool/releases/download/v1.2.28/cloud-mta-build-tool_1.2.28_Linux_amd64.tar.gz > /dev/null 2>&1
+          tar -xvzf /tmp/cloud-mta-build-tool_1.2.28_Linux_amd64.tar.gz > /dev/null 2>&1
+          sudo mv mbt /usr/local/bin/
+          # Install cds-dk (npm output redirected)
+          npm i -g --silent @sap/cds-dk@9
+          # Perform MTA build and deploy
+          mbt build
+          cf install-plugin multiapps -f
+          cf deploy mta_archives/sdmincidents_1.0.0.mtar -f

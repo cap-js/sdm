@@ -1,0 +1,70 @@
+name: Multi Tenancy Deploy
+
+on:
+  workflow_dispatch:
+    inputs:
+      space:
+        description: 'CF Space to deploy'
+        required: true
+      sdm_branch:
+        description: 'Branch to use for deployment'
+        required: true
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    environment: dev
+    env:
+      CF_API: ${{ secrets.CF_API }}
+      CF_ORG: ${{ secrets.CF_ORG }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+        with:
+          ref: ${{ github.event.inputs.sdm_branch }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020  # v4
+        with:
+          node-version: 22.23.4
+
+      - name: Login to Cloud Foundry
+        uses: cap-js/cf-setup@c52742d9cfff538a77265af25c054758da9813da # v2.1.0
+        with:
+          api: ${{ secrets.CF_API }}
+          org: ${{ secrets.CF_ORG }}
+          space: ${{ github.event.inputs.space }}
+          origin: ${{ vars.CF_USER_ORIGIN }}
+          oidc-audience: ${{ vars.CIS_ISSUER_URI }}
+
+      - name: Prepare app & Build and deploy
+        run: |
+          npm pack
+          mv *.tgz app/multi-tenant/personal-space/cap-js-incidents-app/
+          cd app/multi-tenant/personal-space/cap-js-incidents-app
+          npm i *.tgz
+
+      - name: Inject secrets into mta.yaml
+        working-directory: app/multi-tenant/personal-space/cap-js-incidents-app
+        run: |
+          sudo wget -qO /usr/local/bin/yq https://github.com/mikefarah/yq/releases/latest/download/yq_linux_amd64
+          sudo chmod a+x /usr/local/bin/yq
+          yq -i e '(.modules[] | select(.name == "incidents-mtx-srv")).properties.REPOSITORY_ID = "${{ secrets.REPOSITORY_ID_MT }}"' mta.yaml
+          yq -i e '(.modules[] | select(.name == "incidents-mtx-mtx")).requires[] |= (select(.name == "app-api").properties.REPOSITORY_ID = "${{ secrets.REPOSITORY_ID_MT }}")' mta.yaml
+          yq -i e '(.modules[] | select(.name == "incidents-mtx-mtx")).properties.DATABASE_ID = "${{ secrets.DATABASE_ID_MT }}"' mta.yaml
+
+      - name: Build and deploy
+        working-directory: app/multi-tenant/personal-space/cap-js-incidents-app
+        run: |
+          wget -P /tmp https://github.com/SAP/cloud-mta-build-tool/releases/download/v1.2.28/cloud-mta-build-tool_1.2.28_Linux_amd64.tar.gz
+          tar -xvzf /tmp/cloud-mta-build-tool_1.2.28_Linux_amd64.tar.gz
+          sudo mv mbt /usr/local/bin/
+          npm i -g @sap/cds-dk@9
+          mbt build
+          cf install-plugin multiapps -f
+          cf deploy mta_archives/capire.incidents.mtx_0.0.3.mtar -f
