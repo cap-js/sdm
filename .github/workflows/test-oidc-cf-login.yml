@@ -1,0 +1,24 @@
+name: Test OIDC CF Login
+
+on:
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  test-login:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Login to Cloud Foundry
+        uses: cap-js/cf-setup@c52742d9cfff538a77265af25c054758da9813da # v2.1.0
+        with:
+          api: ${{ secrets.CF_API }}
+          org: ${{ secrets.CF_ORG }}
+          space: developcap
+          origin: ${{ vars.CF_USER_ORIGIN }}
+          oidc-audience: ${{ vars.CIS_ISSUER_URI }}
+
+      - name: Verify login
+        run: cf target
