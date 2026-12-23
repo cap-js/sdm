@@ -34,8 +34,7 @@
       "source": "^/odata/(.*)$",
       "target": "/odata/$1",
       "destination": "incidents-mtx-srv",
-      "authenticationType": "xsuaa",
-      "csrfProtection": false
+      "authenticationType": "xsuaa"
     },
     {
       "source": "^/(.*)",
