@@ -37,6 +37,7 @@ const {
   getDraftAdministrativeData_DraftUUIDForUpId,
   getAttachmentById,
   editLinkInDraft,
+  getDraftOwnerForParent,
 } = require("../../lib/persistence");
 const {
   deleteAttachmentsOfFolder,
@@ -122,6 +123,7 @@ jest.mock("../../lib/persistence", () => ({
   getDraftAdministrativeData_DraftUUIDForUpId: jest.fn(),
   getAttachmentById: jest.fn(),
   editLinkInDraft: jest.fn(),
+  getDraftOwnerForParent: jest.fn(),
 }));
 jest.mock("../../lib/util", () => ({
   checkAttachmentsToRename: jest.fn(),
@@ -1894,7 +1896,7 @@ describe("SDMAttachmentsService", () => {
     let service;
     let cache;
     const repositoryId = 'mockRepositoryId';
-    const cacheKey = `validSecondaryProperties_${repositoryId}`;
+    const cacheKey = `validSecondaryProperties_${repositoryId}_default-subdomain`;
   
     beforeEach(() => {
       jest.clearAllMocks();
