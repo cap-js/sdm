@@ -798,9 +798,9 @@ describe("util", () => {
         key1: "value1",
         key2: "value2",
       };
-  
+
       prepareSecondaryProperties(formData, secondaryProperties);
-  
+
       expect(formData.append).toHaveBeenCalledTimes(6);
       expect(formData.append).toHaveBeenCalledWith("propertyId[1]", "cmis:name");
       expect(formData.append).toHaveBeenCalledWith("propertyValue[1]", "testFileName");
@@ -808,6 +808,25 @@ describe("util", () => {
       expect(formData.append).toHaveBeenCalledWith("propertyValue[2]", "value1");
       expect(formData.append).toHaveBeenCalledWith("propertyId[3]", "key2");
       expect(formData.append).toHaveBeenCalledWith("propertyValue[3]", "value2");
+    });
+
+    it("should append empty string for null cmis:description value", () => {
+      const secondaryProperties = { "cmis:description": null };
+
+      prepareSecondaryProperties(formData, secondaryProperties);
+
+      expect(formData.append).toHaveBeenCalledWith("propertyId[1]", "cmis:description");
+      expect(formData.append).toHaveBeenCalledWith("propertyValue[1]", "");
+      expect(formData.append).toHaveBeenCalledTimes(2);
+    });
+
+    it("should skip propertyValue append for null value on non-description key", () => {
+      const secondaryProperties = { "some:property": null };
+
+      prepareSecondaryProperties(formData, secondaryProperties);
+
+      expect(formData.append).toHaveBeenCalledWith("propertyId[1]", "some:property");
+      expect(formData.append).toHaveBeenCalledTimes(1);
     });
   });
 
@@ -984,6 +1003,26 @@ describe("util", () => {
         }), {});
         expect(result.authentication).toBe('OAuth2JWTBearer');
       });
+
+      it("should reject an invalid tenant subdomain in JWT bearer flow", async () => {
+        cds.context = { user: { authInfo: { token: { payload: { ext_attr: { zdn: "bad subdomain!" } } } } } };
+
+        const { transformSDMServiceBindingToJWTBearerCredentialsDestination } = require("../../../lib/util/index");
+        const service = {
+          name: "sdm-service",
+          credentials: {
+            uaa: {
+              url: "https://provider.example.com/oauth/token",
+              clientid: "client123",
+              clientsecret: "secret123"
+            }
+          }
+        };
+
+        await expect(
+          transformSDMServiceBindingToJWTBearerCredentialsDestination(service, {}, "jwt")
+        ).rejects.toMatchObject({ message: "Invalid tenant subdomain", status: 400 });
+      });
     });
 
     describe("transformSDMServiceBindingToClientCredentialsDestination", () => {
@@ -1133,6 +1172,26 @@ describe("util", () => {
           jwt: { ext_attr: { zdn: "param-subdomain" } }
         }));
         expect(result.url).toBe("https://param-subdomain.example.com/oauth/token");
+      });
+
+      it("should reject an invalid tenant subdomain in client credentials flow", async () => {
+        cds.context = { user: { authInfo: { token: { payload: { ext_attr: { zdn: "../evil/path" } } } } } };
+
+        const { transformSDMServiceBindingToClientCredentialsDestination } = require("../../../lib/util/index");
+        const service = {
+          name: "sdm-service",
+          credentials: {
+            uaa: {
+              url: "https://provider.example.com/oauth/token",
+              clientid: "client123",
+              clientsecret: "secret123"
+            }
+          }
+        };
+
+        await expect(
+          transformSDMServiceBindingToClientCredentialsDestination(service, {})
+        ).rejects.toMatchObject({ message: "Invalid tenant subdomain", status: 400 });
       });
     });
 

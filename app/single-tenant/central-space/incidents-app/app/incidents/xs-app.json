@@ -6,8 +6,7 @@
       "source": "^/odata/(.*)$",
       "target": "/odata/$1",
       "destination": "incidents-srv",
-      "authenticationType": "xsuaa",
-      "csrfProtection": false
+      "authenticationType": "xsuaa"
     },
     {
       "source": "^/resources/(.*)$",
