@@ -859,7 +859,7 @@ jobs:
         run: |
           set -e
           JSON_FILE="test/integration/credentials.json"
-          appUrlMT="sdmgoogleworkspacedev-${{ env.space }}-incidents-mtx-srv.cfapps.eu12.hana.ondemand.com"
+          appUrlMT="${{ secrets.CF_ORG }}-${{ env.space }}-incidents-mtx-srv.cfapps.eu12.hana.ondemand.com"
 
           (
             set +x
@@ -882,9 +882,9 @@ jobs:
               --arg consumerSubdomainMT1 "${{ secrets.CONSUMERSUBDOMAINMT1 }}" \
               --arg consumerSubaccountIdMT2 "${{ secrets.CONSUMERSUBACCOUNTIDMT2 }}" \
               --arg consumerSubdomainMT2 "${{ secrets.CONSUMERSUBDOMAINMT2 }}" \
-              --arg SAAS_APP_NAME "incidents-mtx-sdmgoogleworkspacedev-${{ env.space }}-multitenancytest" \
+              --arg SAAS_APP_NAME "incidents-mtx-${{ secrets.CF_ORG }}-${{ env.space }}-multitenancytest" \
               --arg ROLE_COLLECTION_NAME "test-cases-role" \
-              --arg APP_ROLE_FILTER "incidents-mtx-sdmgoogleworkspacedev-${{ env.space }}-multitenancytest!t5256" \
+              --arg APP_ROLE_FILTER "incidents-mtx-${{ secrets.CF_ORG }}-${{ env.space }}-multitenancytest!t5256" \
               --arg BTP_CLI_URL "${{ secrets.BTP_CLI_URL }}" \
               --arg BTP_GLOBAL_ACCOUNT_SUBDOMAIN "${{ secrets.BTP_GLOBAL_ACCOUNT_SUBDOMAIN }}" \
               --arg APP_NAME "incidents-srv" \
